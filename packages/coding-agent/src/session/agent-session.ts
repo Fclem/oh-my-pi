@@ -426,6 +426,8 @@ import type {
 	AsyncJobInspection,
 	AsyncJobSnapshot,
 	AsyncJobTree,
+	ClientRunOwner,
+	ClientSteerOptions,
 	CommandMetadataChangedListener,
 	ContextUsageBreakdown,
 	DequeuedMessage,
@@ -1122,6 +1124,14 @@ type ScheduledAgentContinueOptions = AgentContinueOptions & {
 	turnRecords?: AgentMessage[];
 };
 
+/** A steer {@link AgentSession.joinActiveTurn} admitted: its message with hidden companions, as queued. */
+type ClientSteer = {
+	owner: ClientRunOwner;
+	messages: readonly AgentMessage[];
+	/** The transcript has it, so the next request carries it. */
+	recorded: boolean;
+};
+
 type ScheduledAgentContinueRequest = {
 	schedulerToken: number;
 	options: ScheduledAgentContinueOptions;
@@ -1143,7 +1153,13 @@ type PromptDispatchOutcome = { sessionClaimed: boolean };
 
 type CustomPromptOptions = Pick<
 	PromptOptions,
-	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptQueued" | "followUps" | "throwOnDrop"
+	| "streamingBehavior"
+	| "toolChoice"
+	| "onPromptAdmitted"
+	| "onPromptQueued"
+	| "followUps"
+	| "throwOnDrop"
+	| "clientRunOwner"
 > & {
 	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
 	keywordSource?: string;
@@ -1896,6 +1912,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * client-owned (retries and continuations inside the bracket stay steerable).
 	 */
 	#clientRunClaimed = false;
+	/**
+	 * The client's prompt whose input a run took last ({@link PromptOptions.clientRunOwner}). Unlike
+	 * {@link #clientRunClaimed} it outlives the prompt call: the run stays that prompt's while it waits on
+	 * background work and through the turns that work starts, until {@link #closeRun}.
+	 */
+	#clientRunOwner: ClientRunOwner | undefined;
+	/** Steers {@link joinActiveTurn} admitted to the open run, by user message, until a response to them begins. */
+	readonly #clientSteers = new Map<AgentMessage, ClientSteer>();
 	/** Dialogs open and waiting for the user's answer; while any is, the computer turn is ended. */
 	#userWaitCount = 0;
 	/** Whether the open dialogs ended a prompt's computer turn, which goes on once they settle. */
@@ -4066,6 +4090,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		this.#rehydrateCheckpointRewindState();
 
+		// Stays on while a transition detaches the session: a loop can take a steer then too.
+		this.addDisposer(this.agent.subscribe(event => this.#trackClientSteers(event)));
 		// Always subscribe to agent events for internal handling
 		// (session persistence, hooks, auto-compaction, retry logic)
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
@@ -4696,7 +4722,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * transcript it belonged to is being replaced, so it closes without `agent_end`.
 	 */
 	#cancelOwnAsyncJobs(reason?: unknown): void {
-		if (this.#runActive) this.#closeRun();
+		if (this.#runActive) this.#abandonRun();
 		this.#asyncJobManager?.tailCursors.forgetReader(this.#agentId ?? "");
 		if (!this.#agentId) return;
 		const manager = this.#asyncJobManager;
@@ -7661,6 +7687,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			yielded: true,
 			paused: false,
 		};
+		if (this.#clientSteers.size > 0 && this.#holdForClientSteers(this.#loopEnd)) return;
 		// An agent may start blocking on this one after its loop stopped (a paused run): the
 		// stall guard's notice turn then continues the run, as at the loop's end.
 		if (this.#lastTurnSettledCleanly() && this.#continueForStalledWaiters()) {
@@ -7674,6 +7701,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const end = this.#loopEnd;
+		// Any steer left failed with the error this end reports.
+		this.#clientSteers.clear();
 		this.#closeRun();
 		void this.#emitSessionEvent(end.event).catch(error =>
 			logger.warn("agent_end session event emission failed", { error: String(error) }),
@@ -7682,6 +7711,101 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the settle): nothing polls the queue any more, so it starts the next run.
 		this.#drainStrandedQueuedMessages();
 		void this.#notifyExtensionsLoopEnd(end.activeMessages);
+	}
+
+	#hasQueuedClientSteers(): boolean {
+		for (const message of this.#clientSteers.keys()) if (this.isQueuedMessage(message)) return true;
+		return false;
+	}
+
+	/** Give up on admitted steers, also taking them off the queue, where a later prompt would pick them up. */
+	#failClientSteers(failed: (message: AgentMessage, steer: ClientSteer) => boolean, error: unknown): void {
+		const messages: AgentMessage[] = [];
+		const owners = new Set<ClientRunOwner>();
+		for (const [message, steer] of this.#clientSteers) {
+			if (!failed(message, steer)) continue;
+			this.#clientSteers.delete(message);
+			messages.push(...steer.messages);
+			owners.add(steer.owner);
+		}
+		if (owners.size === 0) return;
+		// Whoever holds queued messages, such as a session switch that then fails, must not put these back.
+		for (const message of messages) {
+			if (this.#heldQueuedMessages.delete(message)) this.#withdrawnHeldMessages.add(message);
+		}
+		this.dropQueuedMessages(messages);
+		for (const owner of owners) owner.steersFailed(error);
+	}
+
+	/**
+	 * A stopped prompt takes the steers with it that the model has not taken: left queued, whatever runs next
+	 * would take them. Runs before anything else touches the queue, since what the loop dequeued would
+	 * otherwise come back to it, or be recorded once the queue is replaced.
+	 */
+	#dropStoppedClientSteers(): void {
+		const stopped = (steer: ClientSteer): boolean => !steer.owner.takesSteers();
+		if (![...this.#clientSteers.values()].some(stopped)) return;
+		const { steering, followUp } = this.agent.withdrawUndeliveredQueuedMessages();
+		this.agent.replaceQueues(
+			[...steering, ...this.agent.peekSteeringQueue()],
+			[...followUp, ...this.agent.peekFollowUpQueue()],
+		);
+		this.#failClientSteers(
+			(_message, steer) => stopped(steer),
+			new Error("The prompt was stopped before it took the steered message"),
+		);
+	}
+
+	/** A steer is settled by the first response that ends after the transcript took it. */
+	#trackClientSteers(event: AgentEvent): void {
+		if (event.type !== "message_end" || this.#clientSteers.size === 0) return;
+		if (event.message.role === "user") {
+			const steer = this.#clientSteers.get(event.message);
+			if (steer) steer.recorded = true;
+		} else if (event.message.role === "assistant") {
+			for (const [message, steer] of this.#clientSteers) if (steer.recorded) this.#clientSteers.delete(message);
+		}
+	}
+
+	/**
+	 * Keeps the open run going while a steer a client was told is in it is still queued, so the prompt
+	 * awaiting the run cannot settle first. A steer nothing can deliver any more fails instead.
+	 * Returns whether the run must wait.
+	 */
+	#holdForClientSteers(end: LoopEnd): boolean {
+		// Off the queue without a response: a gate stopped the loop before its request, or something else in the
+		// session took the message back. One recorded by a loop that failed shows that error, and the next
+		// request still carries it.
+		const lastAssistant = end.event.messages.findLast(message => message.role === "assistant");
+		const failed = lastAssistant?.stopReason === "error";
+		const refusal = this.#costGate.check()?.message;
+		this.#failClientSteers(
+			(message, steer) => !this.isQueuedMessage(message) && !(steer.recorded && failed),
+			new Error(refusal ?? "The run stopped before the model took the steered message"),
+		);
+		if (!this.#hasQueuedClientSteers()) return this.#postPromptTasks.size > 0;
+		// Both drain the queue once they end.
+		if (this.#queueDrainPauseDepth > 0 || this.isCompacting) return true;
+		if (!this.#queuedMessageDrainBlocked) {
+			this.#scheduleQueuedMessageDrain();
+			if (this.#postPromptTasks.size > 0) return true;
+		}
+		this.#failClientSteers(
+			message => this.isQueuedMessage(message),
+			new Error(lastAssistant?.errorMessage ?? "The steered message could not start a turn"),
+		);
+		return this.#postPromptTasks.size > 0;
+	}
+
+	/**
+	 * A queued batch could not be prepared for delivery. Failing its client's steers here withdraws them, so
+	 * the loop goes on as if they had never been queued and nothing tries them again.
+	 */
+	#failUnpreparedClientSteers(batch: readonly AgentMessage[], error: unknown): void {
+		if (!batch.some(message => this.#clientSteers.has(message))) return;
+		this.#failClientSteers(message => batch.includes(message), error);
+		// Preparing it may have blocked the drain for the messages behind it too.
+		this.#allowQueuedMessageDrainRetry();
 	}
 
 	/** Whether the latest model turn ended on its own with an answer: no error, abort, or stop mid-tool-use. */
@@ -7697,9 +7821,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.yieldQueue.clear("passive-job-notify");
 	}
 
-	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
+	/** Close the open run without an `agent_end`: a transition or dispose drops it with its transcript. */
+	#abandonRun(): void {
+		// A branch lets the loop go on: a client's run stays open for it, and ends with it.
+		if (this.#clientRunOwner && this.agent.state.isStreaming && !this.#isDisposed) return;
+		this.#closeRun();
+		this.#failClientSteers(() => true, new Error("The session moved on before the model took the steered message"));
+	}
+
+	/** Close the open run; `agent_end` follows unless it is abandoned ({@link #abandonRun}). */
 	#closeRun(): void {
 		this.#runActive = false;
+		// A prompt call still in flight, as a command's is, owns the next run it starts too.
+		if (this.#clientPromptInFlightCount === 0) this.#clientRunOwner = undefined;
 		if (this.backgroundLifecycle === "externalHost") this.#closePassiveDeliveries();
 		this.#loopEnd = undefined;
 		this.#emitRunState("idle");
@@ -8965,7 +9099,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
 		for (const dispose of this.#disposers.splice(0)) dispose();
-		if (this.#runActive) this.#closeRun();
+		if (this.#runActive) this.#abandonRun();
 		this.#modelDiscoveryAbortController.abort();
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
@@ -9625,6 +9759,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!this.agent.hasQueuedMessages()) {
 			this.#queuedMessageDrainBlocked = false;
 		}
+		// A client's steer may be what left the queue, and its run waits for it.
+		if (this.#clientSteers.size > 0) this.#scheduleRunCheck();
 	}
 
 	async #runQueuedUsageAwarePreflight(signal?: AbortSignal): Promise<boolean> {
@@ -12250,6 +12386,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		signal: AbortSignal,
 		queue: QueuedMessageQueue,
 	): Promise<QueuedMessagePreparation> | undefined => {
+		const preparation = this.#prepareQueuedBatch(messages, signal, queue);
+		// Registered first, so it runs before the agent sees the failure and puts the batch back.
+		preparation?.catch((error: unknown) => {
+			if (!signal.aborted) this.#failUnpreparedClientSteers(messages, error);
+		});
+		return preparation;
+	};
+
+	#prepareQueuedBatch(
+		messages: readonly AgentMessage[],
+		signal: AbortSignal,
+		queue: QueuedMessageQueue,
+	): Promise<QueuedMessagePreparation> | undefined {
 		const userMessages = messages.filter(isUserAuthoredQueuedMessage);
 		const first = userMessages[0];
 		if (!first) return undefined;
@@ -12276,7 +12425,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
 				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
 		return this.#commitOnDelivery(preparation, messages, promptText);
-	};
+	}
 
 	/**
 	 * Finish a queued batch when it is delivered: apply `chillax`, so a steer relaxes the running
@@ -12514,7 +12663,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted" | "clientRunOwner"
 		> & {
 			prependMessages?: AgentMessage[];
 			/** See {@link CustomPromptOptions}. */
@@ -12868,6 +13017,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (options?.clientOwned) {
 						this.#clientRunClaimed = true;
 						this.#wakeDispatchLiveWaiters();
+					}
+					// Input of a prompt that is over, or of none, leaves the run with its owner.
+					if (options?.clientRunOwner?.takesSteers()) {
+						this.#clientRunOwner = options.clientRunOwner;
+						// Not left to `agent_start`, which a session that is still detached does not hear.
+						this.#openRun();
 					}
 					options?.followUpBatch?.release();
 				});
@@ -13235,32 +13390,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Atomically enqueue a user-authored message onto the steering or follow-up
-	 * queue of the currently running turn. The primitive behind the ACP
+	 * queue of the client's open run. The primitive behind the ACP
 	 * `_session/steering` extension method (`packages/coding-agent/src/modes/acp/acp-agent.ts`).
 	 *
-	 * The busy-check is not a TOCTOU snapshot: the message is admitted through
-	 * `#queueUserMessage`, which — for this admission — re-checks liveness after
-	 * its awaits (image normalization) and never schedules
-	 * the idle queue drain, so:
+	 * The ownership check is not a TOCTOU snapshot: the message is admitted through
+	 * `#queueUserMessage`, which — for this admission — repeats it after its awaits
+	 * (image normalization), in the same synchronous step as the enqueue, so:
 	 *
-	 * - a run that settled mid-admission classifies as `false` (not admitted)
-	 *   and the caller keeps its content — no invisible autonomous continuation
-	 *   can claim it;
-	 * - a run that stays live owns delivery: its agent loop polls the steering
-	 *   queue at tool-batch and model-call boundaries.
+	 * - a run that ended mid-admission, or whose prompt did ({@link ClientRunOwner.takesSteers}),
+	 *   classifies as `false` (not admitted) and the caller keeps its content — neither an
+	 *   invisible autonomous continuation nor a later prompt can claim it;
+	 * - a run that streams owns delivery: its agent loop polls the queue at
+	 *   tool-batch and model-call boundaries;
+	 * - a run paused for background work resumes with the message, as a finished job would
+	 *   resume it: the same run goes on, and a job delivered meanwhile rides along or wakes it
+	 *   afterwards.
 	 *
-	 * Everything else that enqueues user input (`prompt()`, `steer()`,
-	 * `followUp()`, the idle paths) schedules the idle drain as before; only
-	 * this admission does not, because it only ever targets a live run.
+	 * An admitted message holds its run open until it is delivered ({@link #holdForClientSteers}).
 	 *
-	 * @returns `true` when the message was admitted onto the live run's queue;
-	 *   `false` when no run was live at (or survived) admission.
+	 * @returns `true` when the message was admitted; `false` when the client had no run to join
+	 *   at (or after) admission. Rejects only when the message was not admitted.
 	 */
-	async joinActiveTurn(
-		text: string,
-		images?: ImageContent[],
-		options?: { queue?: "steering" | "followUp" },
-	): Promise<boolean> {
+	async joinActiveTurn(text: string, images?: ImageContent[], options?: ClientSteerOptions): Promise<boolean> {
+		const clientSteer = options ?? {};
 		// Liveness first: an idle session hands the content back
 		// (`promptRequired` at the ACP bridge) without validating it — the
 		// host resubmits through session/prompt, the only path that can
@@ -13271,7 +13423,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// stranded-message drain, whose continuation has no owner on the
 		// client side (the ACP promptTurn has already settled and
 		// unsubscribed) — refuse instead so the caller keeps its content.
-		if (this.#abortInProgress) return false;
+		//
 		// A client-owned prompt must own the run: `#clientPromptInFlightCount`
 		// is raised by `#prompt` (the session.prompt — ACP session/prompt —
 		// path) synchronously at submission, before any dispatch
@@ -13283,8 +13435,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// has no client forwarder (`#handlePromptEvent` drops events with no
 		// promptTurn), so a steer admitted into one would answer invisibly
 		// and be reported `injected`. Refuse instead — the host keeps its
-		// content and resubmits through session/prompt.
-		if (this.#clientPromptInFlightCount === 0) return false;
+		// content and resubmits through session/prompt. The count is back at
+		// zero once the prompt call returns, though the run it claimed may
+		// still wait on background work: `#clientRunOwner` covers that stretch.
+		const canPark = (): boolean =>
+			!this.#refusesClientSteers() &&
+			this.#clientPromptInFlightCount > 0 &&
+			(clientSteer.owner?.takesSteers() ?? true);
+		if (!this.#admitsClientSteer(clientSteer) && !canPark()) return false;
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
@@ -13296,29 +13454,46 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// until the owning prompt goes live, then admit: the steer injects
 		// at the first batch boundary of the run it was meant for, and the
 		// ACP bridge answers `injected`.
-		if (!this.#clientRunIsLive()) {
-			for (;;) {
-				await this.#waitForPromptDispatchLive();
-				// The owning prompt settled without going live (setup
-				// failure, abort, disposal) or an abort took the window:
-				// keep the caller's content instead of injecting into a
-				// dead run.
-				if (this.#abortInProgress || this.#clientPromptInFlightCount === 0) return false;
-				if (this.#clientRunIsLive()) break;
-				// The client prompt is still dispatching behind an
-				// autonomous run (e.g. an IRC wake its busy-retry is
-				// waiting out) that has since ended: keep parking — only
-				// the client run's own claim (the dispatch-live wake)
-				// admits, never an autonomous run's streaming.
-			}
+		while (!this.#admitsClientSteer(clientSteer)) {
+			// The owning prompt settled without going live (setup
+			// failure, abort, disposal) or an abort took the window:
+			// keep the caller's content instead of injecting into a
+			// dead run. Otherwise the client prompt is still dispatching,
+			// perhaps behind an autonomous run (e.g. an IRC wake its
+			// busy-retry is waiting out): keep parking — only the client
+			// run's own claim (the dispatch-live wake) admits, never an
+			// autonomous run's streaming.
+			if (!canPark()) return false;
+			await this.#waitForPromptDispatchLive();
 		}
 		const mode = options?.queue === "followUp" ? "followUp" : "steer";
 		return await this.#queueUserMessage(expandPromptTemplate(text, [...this.#promptTemplates]), images, mode, {
 			timestamp: Date.now(),
 			rawText: text,
-			requireActiveRun: true,
-			skipIdleDrain: true,
+			clientSteer,
 		});
+	}
+
+	/**
+	 * Whether a client's steer can join the open run now. One that names its prompt joins that prompt's
+	 * run, whether it streams or is paused for background work, and no other. One that names none joins
+	 * only the streaming run of a prompt call in flight.
+	 */
+	#admitsClientSteer({ owner }: ClientSteerOptions): boolean {
+		if (this.#refusesClientSteers()) return false;
+		if (!owner) return this.#clientPromptInFlightCount > 0 && this.#clientRunIsLive();
+		if (this.#clientRunOwner !== owner || !owner.takesSteers()) return false;
+		// While the session is detached only a turn that streams takes steers.
+		return this.agent.state.isStreaming || (this.#runActive && this.#unsubscribeAgent !== undefined);
+	}
+
+	/**
+	 * The open run is ending, or is paused while its transcript may be replaced: no steer can join it. One that
+	 * streams takes steers meanwhile: a branch keeps it, and a session hook may be waiting for its reply.
+	 */
+	#refusesClientSteers(): boolean {
+		if (this.#abortInProgress) return true;
+		return this.#runActive && !this.agent.state.isStreaming && this.isSessionTransitioning;
 	}
 
 	/**
@@ -13334,6 +13509,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#queueDrainPauseDepth === 0) {
 				this.#scheduleIdleQueueDrain();
 				this.#resumeStrandedIrcAsides();
+				// The run may have waited for the queue, and an interrupt can keep that from draining.
+				this.#scheduleRunCheck();
 			}
 		}
 	}
@@ -13370,20 +13547,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 			/**
 			 * `joinActiveTurn` admission: the caller treats "not admitted" as "keep
-			 * your content". A run that settled while image normalization
-			 * was in flight must not strand a late message on an idle
-			 * queue (the idle drain is skipped via `skipIdleDrain`), so classify
-			 * as not-admitted instead. Synchronous from this check to the enqueue —
-			 * no interleaving drain can race it.
+			 * your content". A run or prompt that ended while image normalization
+			 * was in flight must not leave a late message for whatever runs next,
+			 * so classify as not-admitted instead. Synchronous from this check to
+			 * the enqueue — nothing can race it.
 			 */
-			requireActiveRun?: boolean;
-			/**
-			 * `joinActiveTurn` admission: never schedule the idle queue drain —
-			 * the live run owns delivery (its loop polls the steering queue at
-			 * batch/model-call boundaries), and a message admitted while no run
-			 * streams must not auto-continue as an autonomous turn.
-			 */
-			skipIdleDrain?: boolean;
+			clientSteer?: ClientSteerOptions;
 			/**
 			 * `#promptGeneration` captured when prompt() took this submission. abort() (or a
 			 * history rewrite) bumps it; if that lands while images are being prepared, the
@@ -13395,6 +13564,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		while (this.#inputBlocked) await this.#inputBlocked;
 		using _writer = this.#independentMoveWriter.enter();
 		const attribution = options?.attribution ?? "user";
+		const clientSteer = options?.clientSteer;
 		// A user's steer or follow-up is the feedback a refused plan waits for.
 		if (attribution === "user" && mode !== "aside") this.#planDecisionAwaitsUser = false;
 		const timestamp = options?.timestamp;
@@ -13454,15 +13624,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// `joinActiveTurn` admission: after every await above, the run that was
 		// live at call time may have settled — or `abort()` may have started
 		// (its `#abortInProgress` flag is raised synchronously at entry, while
-		// `isStreaming` can stay true until cleanup drains) — or, with
-		// `requireActiveRun`, the CLIENT turn that admitted this steer may
-		// have settled during the preprocessing awaits while an autonomous
-		// wake (IRC, scheduler) took over `isStreaming`. Classify either as
+		// `isStreaming` can stay true until cleanup drains) — or the CLIENT
+		// turn this steer targeted may have settled during the preprocessing
+		// awaits while an autonomous wake (IRC, scheduler) or the client's next
+		// prompt took over `isStreaming`. Classify all as
 		// not-admitted so the caller (the ACP bridge) keeps its content for the
 		// host; the enqueue below is synchronous, so nothing interleaves
 		// between this check and the message landing on the queue.
-		if (options?.requireActiveRun && (this.#abortInProgress || !this.#clientRunIsLive())) {
-			return false;
+		if (clientSteer) {
+			if (!this.#admitsClientSteer(clientSteer)) return false;
+			const refusal = clientSteer.owner && this.#costGate.check();
+			if (refusal) throw new Error(refusal.message);
 		}
 		if (mode === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
@@ -13496,15 +13668,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp ?? Date.now(),
 			rawText,
 			richText,
+			clientSteer,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
-		// joinActiveTurn admission must never start an autonomous turn: the
-		// live run owns delivery, and an idle queue stays put until the host
-		// decides what to do with its content.
-		if (!options?.skipIdleDrain) {
-			this.#scheduleIdleQueueDrain();
-		}
+		// A no-op while a turn streams. A steer admitted to its prompt's paused run resumes it here; one that
+		// names no prompt never starts a turn.
+		if (!clientSteer || clientSteer.owner) this.#scheduleIdleQueueDrain();
 		return true;
 	}
 
@@ -13520,6 +13690,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		timestamp: number,
 		rawText: string,
 		richText?: readonly RichTextPart[],
+		clientSteer?: ClientSteerOptions,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage = {
@@ -13533,6 +13704,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
 		this.#queuedMessageRawText.set(userMessage, rawText);
 		const group = [...companions, userMessage];
+		clientSteer?.onAdmitted?.();
+		if (clientSteer?.owner)
+			this.#clientSteers.set(userMessage, { owner: clientSteer.owner, messages: group, recorded: false });
 		if (mode === "followUp") {
 			for (const message of group) this.agent.followUp(message);
 			return group;
@@ -13734,6 +13908,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		this.#queuedMessageDrainScheduled = true;
+		const { signal } = this.#postPromptTasksAbortController;
 		this.#scheduleAgentContinue({
 			source: "queued-message-drain",
 			queuedOnly: true,
@@ -13746,8 +13921,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onSkip: () => {
 				this.#queuedMessageDrainScheduled = false;
 			},
-			onError: () => {
+			onError: error => {
 				this.#queuedMessageDrainScheduled = false;
+				// Whatever cancelled it, such as `/compact`, drains the queue again or drops it.
+				if (signal.aborted && this.#hasQueuedClientSteers()) return;
+				// What stopped it is not one of the client's steers, and keeps them all from being delivered.
+				this.#failClientSteers(message => this.isQueuedMessage(message), error);
 				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
 			},
 		});
@@ -14365,7 +14544,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async sendUserMessage(
 		content: string | (TextContent | ImageContent)[],
-		options?: SendUserMessageOptions,
+		options?: SendUserMessageOptions & Pick<PromptOptions, "clientRunOwner">,
 	): Promise<void> {
 		// Normalize content to text string + optional images
 		let text: string;
@@ -14416,6 +14595,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			images,
 			streamingBehavior: deliveredAsAside ? "aside" : "steer",
 			throwOnDrop: true,
+			clientRunOwner: options?.clientRunOwner,
 		});
 	}
 
@@ -14592,8 +14772,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	dropQueuedMessages(messages: Iterable<AgentMessage>): void {
 		const dropped = new Set(messages);
 		if (dropped.size === 0) return;
-		const kept = (queue: readonly AgentMessage[]): AgentMessage[] => queue.filter(message => !dropped.has(message));
-		this.agent.replaceQueues(kept(this.agent.peekSteeringQueue()), kept(this.agent.peekFollowUpQueue()));
+		// Replacing a queue forgets what it has on its way to the model, so leave one that loses nothing alone.
+		const drop = (queue: "steering" | "followUp", pending: readonly AgentMessage[]): void => {
+			const kept = pending.filter(message => !dropped.has(message));
+			if (kept.length < pending.length) this.agent.replaceQueue(queue, kept);
+		};
+		drop("steering", this.agent.peekSteeringQueue());
+		drop("followUp", this.agent.peekFollowUpQueue());
 		this.#reconcileQueuedMessageDrain();
 	}
 
@@ -15581,6 +15766,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// true })), and on a user interrupt advisor concerns, out of the steer/follow-up queues
 		// before any await so the post-abort stranded-message drain can't auto-resume the run on
 		// them. They are recorded in the transcript once the agent settles (below).
+		this.#dropStoppedClientSteers();
 		const strandedMessages = this.#extractInterruptedQueuedMessages(userInterrupt);
 		// Session switch/compact paths disconnect first; explicit aborts should
 		// leave any queued steer/follow-up visible for the user rather than

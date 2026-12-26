@@ -13,6 +13,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 
@@ -209,6 +210,35 @@ describe("AgentSession steer run ownership", () => {
 		await session.waitForIdle();
 		expect(session.getQueuedMessages().steering).toEqual([]);
 		expect(userIndexContaining(session.agent.state.messages, "steer the failing prompt")).toBe(-1);
+	});
+
+	it("keeps a host's follow-up for the next prompt when a user interrupt ends the run first", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session } = await createSession(
+			[
+				async () => {
+					streaming.resolve();
+					await release.promise;
+					return { content: ["first answer"] };
+				},
+				() => ({ content: ["second answer"] }),
+				() => ({ content: ["follow-up answer"] }),
+			],
+			() => "test-key",
+		);
+		const first = session.prompt("client question");
+		await streaming.promise;
+		expect(await session.joinActiveTurn("then run the tests", undefined, { queue: "followUp" })).toBe(true);
+		const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+		release.resolve();
+		await aborting;
+		await first;
+		await session.waitForIdle();
+		expect(session.getQueuedMessages().followUp).toEqual(["then run the tests"]);
+		await session.prompt("next question");
+		await session.waitForIdle();
+		expect(userIndexContaining(session.agent.state.messages, "then run the tests")).toBeGreaterThan(0);
 	});
 
 	it("parks a steer behind a background turn's retry until the client prompt claims its own run", async () => {

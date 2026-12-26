@@ -1551,9 +1551,17 @@ describe("ACP agent", () => {
 	const steer = (harness: AgentHarness, params: unknown) =>
 		harness.agent.extMethod("_session/steering", params as Record<string, unknown>);
 
+	/** A prompt that streams until the test's session is gone. */
+	const openPrompt = async (session: FakeAgentSession, harness: AgentHarness, sessionId: string) => {
+		holdPromptStreaming(session);
+		void promptText(harness, sessionId, "original task").catch(() => undefined);
+		await Bun.sleep(0);
+		expect(session.isStreaming).toBe(true);
+	};
+
 	it("injects into a running turn through joinActiveTurn, flattening blocks", async () => {
 		const { harness, sessionId, session } = await openSession();
-		session.isStreaming = true;
+		await openPrompt(session, harness, sessionId);
 		const image = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
 		const result = await steer(harness, {
 			sessionId,
@@ -1602,7 +1610,7 @@ describe("ACP agent", () => {
 	it("hands a steer that outlives its turn back to the host instead of stranding it", async () => {
 		const { harness, sessionId, session } = await openSession();
 		// The run settles while joinActiveTurn is still admitting the message.
-		session.isStreaming = true;
+		await openPrompt(session, harness, sessionId);
 		const realJoin = session.joinActiveTurn.bind(session);
 		session.joinActiveTurn = async (text, images, options) => {
 			session.isStreaming = false;
@@ -1638,7 +1646,7 @@ describe("ACP agent", () => {
 
 	it("reports a failed outcome when the session refuses the steer", async () => {
 		const { harness, sessionId, session } = await openSession();
-		session.isStreaming = true;
+		await openPrompt(session, harness, sessionId);
 		session.steer = async () => {
 			throw new Error("cannot steer");
 		};
@@ -2253,7 +2261,7 @@ describe("ACP agent", () => {
 		expect(content).toContain("# Sample\nDo work.");
 		expect(content).toContain(`[Skill directory: ${skillDir}]`);
 		expect(content).toContain("User: extra context");
-		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer" });
+		expect(session.customMessageOptions[0]).toMatchObject({ streamingBehavior: "steer" });
 	});
 
 	it("keeps prompt image blocks on a skill command's custom message", async () => {

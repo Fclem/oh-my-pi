@@ -570,6 +570,30 @@ export interface AgentSessionConfig {
 	showsTitle?: boolean;
 }
 
+/** A client's prompt. The run it starts or joins is the one its steers join. */
+export interface ClientRunOwner {
+	/** Whether the prompt is open and takes steers. */
+	takesSteers(): boolean;
+	/**
+	 * Steers admitted for this prompt were dropped and will never reach the model. The run may go on (its
+	 * background work still reports) or have been dropped too; either way the prompt must end with `error`.
+	 */
+	steersFailed(error: unknown): void;
+}
+
+/** Options for AgentSession.joinActiveTurn(). */
+export interface ClientSteerOptions {
+	/** Queue the message joins. Default: `steering`. */
+	queue?: "steering" | "followUp";
+	/**
+	 * The prompt the steer is for: only its run takes the steer, also while that run waits for background
+	 * work. Without one, a run takes steers only while its prompt call is in flight.
+	 */
+	owner?: ClientRunOwner;
+	/** Called synchronously on admission. From here on a failure is the prompt's, never the steer's. */
+	onAdmitted?: () => void;
+}
+
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
 	/** The submitted document. The string input is only its routing projection. */
@@ -604,6 +628,8 @@ export interface PromptOptions {
 	streamingBehavior?: "steer" | "followUp" | "aside";
 	/** Optional tool choice override for the next LLM call. */
 	toolChoice?: ToolChoice;
+	/** The client's prompt this input belongs to; its steers join the run this input starts or continues. */
+	clientRunOwner?: ClientRunOwner;
 	/** Send as a developer/system message instead of user. */
 	synthetic?: boolean;
 	/** Whether this prompt is a deliberate user action. */

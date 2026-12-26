@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- ACP clients can send `_session/steering` while a prompt waits on background jobs: the agent answers inside that prompt and the jobs keep running. `initialize` advertises it as `_meta.steering.backgroundWait`, and `failedIsNonAdmission` says a `failed` steer is safe to send again ([#20967](https://github.com/can1357/oh-my-pi/issues/20967))
+
+### Fixed
+
+- An ACP steer the model had not taken when its prompt ended or was cancelled no longer lands in the next prompt, and one that cannot be delivered fails its own prompt ([#20967](https://github.com/can1357/oh-my-pi/issues/20967))
+- ACP clients can steer `/skill:` prompts, and see a turn's error at once when background jobs keep the prompt open ([#20967](https://github.com/can1357/oh-my-pi/issues/20967))
+
 ## [19.8.15] - 2026-12-27
 
 ### Added

@@ -6,6 +6,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
+	errorMessage,
 	getAgentDir,
 	getBlobsDir,
 	isEnoent,
@@ -81,7 +82,12 @@ import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } fro
 import { prePlanJournalData, readPrePlanJournalData } from "../../plan-mode/journal";
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
-import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	type ClientRunOwner,
+	cutsTurnOff,
+} from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
@@ -175,6 +181,13 @@ const SPEECH_MODELS_LIST_METHOD = "speech.models.list";
  * instead of the steering queue. Idle sessions are never consumed or started:
  * the response is always `promptRequired`, so the host submits the prompt
  * itself and keeps owning the turn.
+ *
+ * Two more omp keys advertise what a client may rely on:
+ * - `backgroundWait`: a prompt held open for background jobs takes steers too;
+ *   the paused run resumes inside that prompt.
+ * - `failedIsNonAdmission`: `failed`, like `promptRequired`, proves the message
+ *   was not admitted, so sending it again cannot duplicate it. Once `injected`,
+ *   a failure reaches the client only through the open `session/prompt`.
  */
 const SESSION_STEERING_METHOD = "_session/steering";
 /**
@@ -227,7 +240,7 @@ type PromptQueueState = {
  */
 type PromptDispatchCancellation = { cancelled: boolean };
 
-type PromptTurnState = {
+type PromptTurnState = ClientRunOwner & {
 	abortController: AbortController;
 	cancelRequested: boolean;
 	settled: boolean;
@@ -235,9 +248,9 @@ type PromptTurnState = {
 	latestTerminalOutcome: PromptResponse["stopReason"] | RequestError | undefined;
 	promptEventHandlers: Set<Promise<void>>;
 	/**
-	 * Delivery of streamed assistant `error` chunks this turn (the mapper
-	 * surfaces them as `agent_message_chunk`s). Resolves `true` once at least
-	 * one error chunk reached the client — the `agent_end` error fallback in
+	 * Delivery of assistant `error` chunks since the latest model loop started
+	 * (the mapper surfaces streamed ones as `agent_message_chunk`s). Resolves
+	 * `true` once at least one error chunk reached the client — the error fallback in
 	 * {@link AcpAgent##flushUnreportedTurnError} awaits it and stays silent on
 	 * success, so a fallback racing an in-flight delivery can neither duplicate
 	 * the error nor drop it when delivery fails.
@@ -250,6 +263,15 @@ type PromptTurnState = {
 	 * "turn in flight" predicate (`isPromptTurnInFlight`) every consumer gates on.
 	 */
 	cleanup: Promise<void> | undefined;
+	/**
+	 * Set as the turn starts settling: a steer admitted after that could outlive the prompt. Steers
+	 * admitted before still run under it ({@link AcpAgent##closeSteering}).
+	 */
+	steeringClosed: boolean;
+	/** A steer joined this turn. */
+	steered: boolean;
+	/** Why the turn must reject once its run is over: an admitted steer was never delivered, or the prompt failed. */
+	failure: unknown;
 	publishedToolCalls: Map<string, { name: string; delivered: Promise<void> }>;
 	usageBaseline: UsageStatistics;
 	unsubscribe: (() => void) | undefined;
@@ -1141,7 +1163,7 @@ export class AcpAgent implements Agent {
 			// claude-agent-acp and codex-acp advertise steering; clients such as
 			// agent-shell gate `_session/steering` on it.
 			_meta: {
-				steering: { supported: true },
+				steering: { supported: true, backgroundWait: true, failedIsNonAdmission: true },
 			},
 		};
 	}
@@ -1346,7 +1368,9 @@ export class AcpAgent implements Agent {
 
 				const converted = this.#convertPromptBlocks(params.prompt);
 				const pendingPrompt = Promise.withResolvers<PromptResponse>();
-				record.promptTurn = {
+				const turn: PromptTurnState = {
+					takesSteers: () => this.#ownsSettlement(record, turn) && !turn.steeringClosed,
+					steersFailed: error => this.#failSteeredTurn(record, turn, error),
 					abortController: new AbortController(),
 					cancelRequested: false,
 					settled: false,
@@ -1355,6 +1379,9 @@ export class AcpAgent implements Agent {
 					promptEventHandlers: new Set(),
 					errorTextDelivery: undefined,
 					cleanup: undefined,
+					steeringClosed: false,
+					steered: false,
+					failure: undefined,
 					publishedToolCalls: new Map(),
 					usageBaseline: this.#cloneUsageStatistics(record.session.sessionManager.getUsageStatistics()),
 					unsubscribe: undefined,
@@ -1362,6 +1389,7 @@ export class AcpAgent implements Agent {
 					reject: pendingPrompt.reject,
 					promise: pendingPrompt.promise,
 				};
+				record.promptTurn = turn;
 
 				record.promptTurn.unsubscribe = record.session.subscribe(event => {
 					this.#trackPromptEvent(record, event);
@@ -1392,21 +1420,21 @@ export class AcpAgent implements Agent {
 				// failure for the wire instead of letting transport.ts wrap it as a generic
 				// -32603 internal error.
 				const owningTurn = record.promptTurn;
-				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
-					if (!this.#ownsSettlement(record, owningTurn)) {
-						logger.debug("ACP prompt run rejected after cancel/supersede", { error });
-						return;
-					}
-					this.#finishPrompt(
-						record,
-						undefined,
+				this.#runPromptOrCommand(record, converted.text, converted.images).catch(async (error: unknown) => {
+					owningTurn.failure ??=
 						error instanceof AgentBusyError
 							? RequestError.sessionBusy(error.message, {
 									reason: "session_busy",
 									hint: "steer|followUp|wait",
 								})
-							: error,
-					);
+							: error;
+					owningTurn.steeringClosed = true;
+					await this.#closeSteering(record, owningTurn);
+					if (!this.#ownsSettlement(record, owningTurn)) {
+						logger.debug("ACP prompt run rejected after settlement", { error });
+						return;
+					}
+					this.#finishPrompt(record);
 				});
 
 				return await pendingPrompt.promise;
@@ -1455,7 +1483,10 @@ export class AcpAgent implements Agent {
 		const handling = this.#handlePromptEvent(record, turn, event, owner).catch((error: unknown) => {
 			logger.warn("ACP prompt event handler failed", { error });
 		});
-		if (owner) turn.settlementHandler = handling;
+		if (owner) {
+			turn.settlementHandler = handling;
+			turn.steeringClosed = true;
+		}
 		turn.promptEventHandlers.add(handling);
 		void handling.finally(() => turn.promptEventHandlers.delete(handling));
 	}
@@ -1468,6 +1499,45 @@ export class AcpAgent implements Agent {
 	/** Whether this active turn can settle normally rather than through cancellation. */
 	#ownsSettlement(record: ManagedSessionRecord, turn: PromptTurnState | undefined): turn is PromptTurnState {
 		return turn !== undefined && record.promptTurn === turn && !turn.cancelRequested && !turn.settled;
+	}
+
+	/**
+	 * Take no more steers for `turn`. One it already took keeps the turn open, for more steers too, until the
+	 * run is over, as for a prompt that waits for its own run: the end of that run usually settles the turn here.
+	 */
+	async #closeSteering(record: ManagedSessionRecord, turn: PromptTurnState): Promise<void> {
+		if (turn.steered) {
+			const settled = turn.promise.then(
+				() => undefined,
+				() => undefined,
+			);
+			do {
+				await Promise.race([settled, record.session.waitForRunEnd()]);
+				// A session switch drops the run first. Until it is over, the client's next prompt would run in the old one.
+				await Promise.race([settled, record.session.waitForSessionTransition()]);
+			} while (!turn.settled && record.session.isRunActive);
+		}
+		turn.steeringClosed = true;
+		if (turn.steered) await this.#waitForPromptEventHandlers(turn);
+	}
+
+	/** Shows why a steer `turn` took was dropped; the turn rejects with it once its run is over. */
+	#failSteeredTurn(record: ManagedSessionRecord, turn: PromptTurnState, error: unknown): void {
+		if (!this.#ownsSettlement(record, turn)) return;
+		turn.failure ??= error;
+		// The session dropped the run without an end, so nothing else would settle the prompt. Not before the
+		// session is replaced, though: the client's next prompt would still run in the old one.
+		if (!record.session.isRunActive) {
+			void record.session.waitForSessionTransition().then(() => {
+				if (this.#ownsSettlement(record, turn) && !record.session.isRunActive) this.#finishPrompt(record);
+			});
+			return;
+		}
+		this.#trackCommandDelivery(turn, () => this.#sendErrorText(record, errorMessage(error))).catch(
+			(deliveryError: unknown) => {
+				logger.warn("ACP steer failure update failed", { error: deliveryError });
+			},
+		);
 	}
 
 	async #waitForPromptEventHandlers(turn: PromptTurnState, exclude?: Promise<void>): Promise<void> {
@@ -1584,7 +1654,10 @@ export class AcpAgent implements Agent {
 		if (builtinResult !== false) {
 			if ("prompt" in builtinResult) {
 				const residualBaseline = new Set(record.extensionUserMessageTasks);
-				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, { images });
+				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, {
+					images,
+					clientRunOwner: promptTurn,
+				});
 				// A residual prompt can itself resolve locally (extension command,
 				// custom-TS command, file prompt template). No agent turn means no
 				// `agent_end`, so the prompt turn must be settled here — same pairing
@@ -1592,12 +1665,15 @@ export class AcpAgent implements Agent {
 				// `session/prompt` request never resolves (#9206).
 				if (!residualAgentInvoked) {
 					await this.#waitForExtensionUserMessages(record, residualBaseline);
+					await this.#closeSteering(record, promptTurn);
 					await this.#waitForPromptEventHandlers(promptTurn);
 					if (!this.#ownsSettlement(record, promptTurn)) return;
 					this.#finishPrompt(record, { stopReason: "end_turn" });
 				}
 				return;
 			}
+			await this.#closeSteering(record, promptTurn);
+			if (!this.#ownsSettlement(record, promptTurn)) return;
 			this.#finishPrompt(record, {
 				stopReason: "end_turn",
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
@@ -1606,7 +1682,7 @@ export class AcpAgent implements Agent {
 		}
 
 		const extensionPromptBaseline = new Set(record.extensionUserMessageTasks);
-		const agentInvoked = await record.session.prompt(text, { images });
+		const agentInvoked = await record.session.prompt(text, { images, clientRunOwner: promptTurn });
 		// Extension and custom-TS commands are handled locally inside session.prompt().
 		// An ACP extension command can still call pi.sendUserMessage(), which starts
 		// an async nested prompt through the extension runtime. Keep the ACP turn
@@ -1614,6 +1690,7 @@ export class AcpAgent implements Agent {
 		// only then is `false` proof that the slash command was purely local.
 		if (!agentInvoked) {
 			await this.#waitForExtensionUserMessages(record, extensionPromptBaseline);
+			await this.#closeSteering(record, promptTurn);
 			await this.#waitForPromptEventHandlers(promptTurn);
 			if (!this.#ownsSettlement(record, promptTurn)) return;
 			this.#finishPrompt(record, { stopReason: "end_turn" });
@@ -1636,8 +1713,12 @@ export class AcpAgent implements Agent {
 		if (!skill) {
 			return false;
 		}
+		const promptTurn = record.promptTurn;
 		const built = await record.session.buildUserSkillPrompt(skill, parsed);
-		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), { streamingBehavior: "steer" });
+		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), {
+			streamingBehavior: "steer",
+			clientRunOwner: promptTurn,
+		});
 		return true;
 	}
 
@@ -1886,13 +1967,21 @@ export class AcpAgent implements Agent {
 	 *   dispatching) owns delivery — its agent loop polls the queue at
 	 *   tool-batch and model-call boundaries — and the outcome is
 	 *   `injected`;
-	 * - a run that settles while the steer is being admitted (image
-	 *   preprocessing awaits real time) classifies as not-admitted, the
-	 *   message never reaches the queue, and no autonomous continuation can
-	 *   claim it — the outcome is `promptRequired`;
+	 * - a run paused for background jobs under its open `session/prompt`
+	 *   resumes with the message in that prompt, and the outcome is `injected`;
+	 * - a prompt that is cancelled, starts settling or is replaced while the
+	 *   steer is being admitted (image preprocessing awaits real time)
+	 *   classifies as not-admitted, the message never reaches the queue, and
+	 *   neither an autonomous continuation nor the next prompt can claim it —
+	 *   the outcome is `promptRequired`;
 	 * - an idle session is never started or consumed here: the response is
 	 *   always `promptRequired`, so the host submits the content through
 	 *   `session/prompt` and keeps owning the turn.
+	 *
+	 * `failed` is only ever answered before admission. After it, a message that
+	 * cannot be delivered shows its error in the open `session/prompt` at once.
+	 * That prompt still forwards its background jobs, then rejects with the error.
+	 * A message still queued when its prompt is cancelled goes with it.
 	 *
 	 * omp deliberately never returns `startedNewTurn` (claude-agent-acp's
 	 * behavior without the `idleBehavior` opt-in) because a detached turn has
@@ -1928,27 +2017,39 @@ export class AcpAgent implements Agent {
 		}
 		const queue = steeringQueueFromMeta(params._meta);
 
+		// The steer targets the prompt open now, never one that replaces it while it is prepared.
+		const turn = record.promptTurn;
+		// A turn can stream without one, such as a cancelled command's late message: its answer reaches no client.
+		if (!turn) return { outcome: "promptRequired", queue };
+		let admitted = false;
 		try {
-			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, { queue });
-			if (!admitted) {
-				// Not admitted only when no client prompt owns the turn:
-				// idle (nothing to inject into — the host resubmits
-				// through `session/prompt` as a fresh turn), an autonomous
-				// IRC wake streaming with no client forwarder (a steered
-				// answer would be invisible — the host keeps its content),
-				// or the abort window (a resubmitted prompt there matches
-				// the user's stop intent). A steer that lands mid-dispatch
-				// parks inside `joinActiveTurn` until the owning prompt
-				// goes live and admits it, so it is never refused back.
-				return { outcome: "promptRequired", queue };
-			}
+			admitted = await record.session.joinActiveTurn(converted.text, converted.images, {
+				queue,
+				owner: turn,
+				onAdmitted: () => {
+					admitted = true;
+					turn.steered = true;
+				},
+			});
 		} catch (error: unknown) {
-			return {
-				outcome: "failed",
-				reason: error instanceof Error ? error.message : String(error),
-			};
+			if (!admitted) {
+				return {
+					outcome: "failed",
+					reason: error instanceof Error ? error.message : String(error),
+				};
+			}
+			logger.warn("ACP steer failed after admission", { error });
 		}
-		return { outcome: "injected", queue };
+		// Not admitted only when no client prompt owns the turn:
+		// idle (nothing to inject into — the host resubmits
+		// through `session/prompt` as a fresh turn), an autonomous
+		// IRC wake streaming with no client forwarder (a steered
+		// answer would be invisible — the host keeps its content),
+		// or a prompt being cancelled or settled (a resubmitted prompt
+		// queues behind it). A steer that lands mid-dispatch
+		// parks inside `joinActiveTurn` until the owning prompt
+		// goes live and admits it, so it is never refused back.
+		return { outcome: admitted ? "injected" : "promptRequired", queue };
 	}
 
 	async extNotification(_method: string, _params: { [key: string]: unknown }): Promise<void> {}
@@ -2316,6 +2417,7 @@ export class AcpAgent implements Agent {
 		if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
 			promptTurn.publishedToolCalls.delete(event.toolCallId);
 		}
+		if (event.type === "agent_start") promptTurn.errorTextDelivery = undefined;
 		if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
 			record.toolArgsById.set(event.toolCallId, event.args);
 		}
@@ -2378,6 +2480,13 @@ export class AcpAgent implements Agent {
 		}
 		this.#clearLiveAssistantMessageAfterEvent(record, event);
 
+		// The model's turn is over even though its run waits for background work or goes on with other input:
+		// a steer that failed must show now, since what follows may end the run without an error. A pause the
+		// model did not yield is a retry or continuation of that turn, which reports for itself.
+		if (event.type === "agent_pause" && event.yielded) {
+			await this.#flushUnreportedTurnError(record, promptTurn, event);
+			return;
+		}
 		if (event.type === "agent_end") {
 			await this.#flushMissedFinalAssistantText(record, event);
 			await this.#flushUnreportedTurnError(record, promptTurn, event);
@@ -2457,12 +2566,13 @@ export class AcpAgent implements Agent {
 	 * (`Agent#runLoop`'s catch), so no `message_update`/`message_end` ever maps
 	 * to a session update and the client sees the turn end silently. Errors
 	 * that did stream are tracked via {@link PromptTurnState.errorTextDelivery};
-	 * the fallback awaits that delivery and re-sends only when it failed.
+	 * the fallback awaits that delivery and re-sends only when it failed. A run
+	 * that pauses with such an error reports it then, and not again at its end.
 	 */
 	async #flushUnreportedTurnError(
 		record: ManagedSessionRecord,
 		promptTurn: PromptTurnState,
-		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
+		event: Extract<AgentSessionEvent, { type: "agent_end" | "agent_pause" }>,
 	): Promise<void> {
 		const streamedDelivery = promptTurn.errorTextDelivery;
 		if (streamedDelivery && (await streamedDelivery)) {
@@ -2479,11 +2589,20 @@ export class AcpAgent implements Agent {
 		if (!errorMessage || isSilentAbort(lastAssistant)) {
 			return;
 		}
+		const delivery = this.#sendErrorText(record, errorMessage);
+		promptTurn.errorTextDelivery = delivery.then(
+			() => true,
+			() => false,
+		);
+		await delivery;
+	}
+
+	async #sendErrorText(record: ManagedSessionRecord, text: string): Promise<void> {
 		await this.#connection.sessionUpdate({
 			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "agent_message_chunk",
-				content: { type: "text", text: errorMessage },
+				content: { type: "text", text },
 				messageId: record.liveMessageId ?? crypto.randomUUID(),
 			},
 		});
@@ -2565,8 +2684,10 @@ export class AcpAgent implements Agent {
 		if (!promptTurn.cleanup && record.promptTurn === promptTurn) {
 			record.promptTurn = undefined;
 		}
-		if (error !== undefined) {
-			promptTurn.reject(error);
+		// Only the client's own cancel explains a steer that was dropped.
+		const failure = error ?? (promptTurn.cancelRequested ? undefined : promptTurn.failure);
+		if (failure !== undefined) {
+			promptTurn.reject(failure);
 			return;
 		}
 		promptTurn.resolve(response ?? { stopReason: "end_turn" });
@@ -3580,7 +3701,7 @@ export class AcpAgent implements Agent {
 					});
 				},
 				sendUserMessage: (content, options) => {
-					const task = record.session.sendUserMessage(content, options);
+					const task = record.session.sendUserMessage(content, { ...options, clientRunOwner: record.promptTurn });
 					this.#trackExtensionUserMessage(record, task);
 					return task;
 				},

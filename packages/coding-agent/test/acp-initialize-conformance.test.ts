@@ -44,7 +44,11 @@ describe("ACP initialize conformance", () => {
 				}),
 			}),
 		);
-		expect(response._meta).toEqual({ steering: { supported: true } });
+		// Clients gate on these exact keys: steers reach a prompt waiting on background jobs, and a
+		// `failed` outcome proves the message was not admitted.
+		expect(response._meta).toEqual({
+			steering: { supported: true, backgroundWait: true, failedIsNonAdmission: true },
+		});
 	});
 
 	it("appends terminal setup only for an opted-in client", async () => {
